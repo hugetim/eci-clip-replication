@@ -15,6 +15,8 @@ levels sigma_b and the hyperparameters.
 
 Usage:
     python3 scripts/bayes_eci.py DATA_DIR OUT_DIR [--chains 4 --tune 1000 --draws 1000]
+Epoch's model since Dec 21, 2026, which censors scores below 5% and above 95% (not used in the ECI clip post):
+    python3 scripts/bayes_eci.py DATA_DIR OUT_DIR --censor-bounds 0.05 0.95 --sampler epoch
 DATA_DIR is an archive's epoch_capabilities_index/ folder (Epoch's processed
 fit input, processed_data_for_eci.csv, is used as is).
 Outputs in OUT_DIR: eci.csv, edi.csv (edi, slope, sigma with 90% intervals),
@@ -198,19 +200,68 @@ def sbeta_model(df, delta_prior="halfnormal0.05", xbx_nodes=0, median_centre=Fal
     return model
 
 
+def build_epoch_beta(df, clip=1e-12):
+    """Epoch's priors, constraints and beta likelihood on the scores in df, none of them censored, whichever eci-public
+    is installed: up to e04929a build_bayesian_model clips scores (performance_clip_eps), from 9c990f0 (Dec 21, 2026)
+    it censors them (censor), which with bounds outside every score does nothing."""
+    import inspect
+    if "performance_clip_eps" in inspect.signature(build_bayesian_model).parameters:
+        return build_bayesian_model(df, performance_clip_eps=clip)
+    df = df.assign(performance=df.performance.clip(clip, 1 - clip))
+    return build_bayesian_model(df, censor=(clip / 2, 1 - clip / 2))
+
+
+def epoch_censored_model(df, lower, upper):
+    """Epoch's model since Dec 21, 2026 (eci-public 9c990f0): a score below `lower` contributes log P(Y < lower), one
+    above `upper` log P(Y > upper), and the rest, scores exactly on a bound included, the beta density.
+
+    Same posterior as eci-public's (joint log density equal to 1e-11), built here so that it runs with either version
+    of eci-public. The tail probability is beta_logcdf_small's series: at x = 0.05, 60 terms are exact to 3e-13 for
+    kappa up to 200 and 2e-8 up to 500 (the fits have kappa < 250).
+
+    Sample it with --sampler epoch: nutpie missed Epoch's convergence checks on the Dec 21, 2026 data.
+    """
+    import pymc as pm
+    import pytensor.tensor as pt
+    low, high = df.performance < lower, df.performance > upper
+    inner, edge = df[~(low | high)], df[low | high]
+    model = build_epoch_beta(inner)
+    models, benches = list(model.coords["model"]), list(model.coords["benchmark"])
+    assert set(df.Model) == set(models) and set(df.benchmark) == set(benches), \
+        "every model and benchmark needs at least one uncensored score"
+    mi = np.array([models.index(m) for m in edge.Model])
+    bi = np.array([benches.index(b) for b in edge.benchmark])
+    is_low = (edge.performance < lower).to_numpy()
+    with model:
+        eta = model["slope"][bi] * (model["capability"][mi] - model["difficulty"][bi])
+        mu = pt.clip(pm.math.sigmoid(eta), 1e-6, 1 - 1e-6)  # Epoch's clip on mu (eci.evaluation.MU_EPS)
+        k = model["kappa"][bi]
+        a = pt.where(is_low, mu * k, (1 - mu) * k)
+        b = pt.where(is_low, (1 - mu) * k, mu * k)
+        x = np.where(is_low, lower, 1 - upper)
+        pm.Potential("censored", beta_logcdf_small(a, b, x, n_terms=60).sum())
+    print(f"Epoch's censored model: {int(low.sum())} scores below {lower}, {int(high.sum())} above {upper}", flush=True)
+    return model
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data_dir")
     ap.add_argument("out_dir")
     ap.add_argument("--chains", type=int, default=4)
     ap.add_argument("--cores", type=int, default=2)
-    ap.add_argument("--tune", type=int, default=1000)
-    ap.add_argument("--draws", type=int, default=1000)
+    ap.add_argument("--tune", type=int, default=None, help="default: 1000 with nutpie, Epoch's schedule with --sampler epoch")
+    ap.add_argument("--draws", type=int, default=None, help="as --tune")
+    ap.add_argument("--sampler", choices=["nutpie", "epoch"], default="nutpie",
+                    help="nutpie, or epoch: eci-public's own procedure (eci.bayesian._sample). Only for Epoch's model")
     ap.add_argument("--adaptation", default="low_rank")
     ap.add_argument("--target-accept", type=float, default=0.95, help="NUTS target acceptance rate (Epoch: 0.95)")
     ap.add_argument("--seed", type=int, default=20261104)
     ap.add_argument("--clip", type=float, default=1e-3,
                     help="clip scores to [clip, 1 - clip] (Epoch's performance_clip_eps; default 0.001)")
+    ap.add_argument("--censor-bounds", type=float, nargs=2, default=None, metavar=("LOWER", "UPPER"),
+                    help="Epoch's model since Dec 21, 2026: scores below LOWER / above UPPER are censored there "
+                         "(Epoch: 0.05 0.95); see epoch_censored_model")
     ap.add_argument("--sbeta", action="store_true",
                     help="extended-support beta (XB): Epoch's beta on [-delta, 1 + delta], clamped to [0, 1] (see sbeta_model)")
     ap.add_argument("--delta-prior", default="halfnormal0.05",
@@ -228,6 +279,10 @@ def main():
     ap.add_argument("--init-set", action="append", default=[], metavar="NAME=VALUE",
                     help="with --init-from: also start this scalar parameter at VALUE (repeatable)")
     args = ap.parse_args()
+    if args.sampler == "epoch" and (args.sbeta or args.xbx or args.init_from):
+        ap.error("--sampler epoch is only for Epoch's model, without --init-from")
+    if args.censor_bounds and (args.sbeta or args.xbx):
+        ap.error("--censor-bounds is only for Epoch's model")
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -243,6 +298,8 @@ def main():
         DIAG_VARS.append("delta"); HYPER.append("delta")
         if args.var_match:
             DIAG_VARS.append("tau_cap"); HYPER.append("tau_cap")
+    elif args.censor_bounds:
+        model = epoch_censored_model(df, *args.censor_bounds)
     else:
         model = build_bayesian_model(df, performance_clip_eps=args.clip)
     models = list(model.coords["model"])
@@ -259,12 +316,24 @@ def main():
         init = init_from_fit(args.init_from, model)
         init.update({k: float(v) for k, v in (kv.split("=", 1) for kv in args.init_set)})
         jitter = {model[v] for v in HYPER if v not in init}
-    t0 = time.time()
-    compiled = nutpie.compile_pymc_model(model, jitter_rvs=jitter, initial_points=init)
-    t1 = time.time()
-    trace = nutpie.sample(compiled, chains=args.chains, cores=args.cores, tune=args.tune,
-                          draws=args.draws, seed=args.seed, adaptation=args.adaptation, target_accept=args.target_accept,
-                          progress_bar=False)
+    attempts = None
+    if args.sampler == "epoch":
+        from eci.bayesian import _sample
+        t0 = t1 = time.time()
+        trace, _, attempts = _sample(model, draws=args.draws, tune=args.tune, chains=args.chains,
+                                     target_accept=args.target_accept, random_seed=args.seed, progressbar=False,
+                                     dense_mass_matrix=True,
+                                     sample_kwargs={"nuts_sampler": "pymc"})  # as in Epoch's environment, which lacks nutpie
+        args.draws, args.tune = int(trace.posterior.sizes["draw"]), attempts[-1]["tune"]
+    else:
+        args.tune = 1000 if args.tune is None else args.tune
+        args.draws = 1000 if args.draws is None else args.draws
+        t0 = time.time()
+        compiled = nutpie.compile_pymc_model(model, jitter_rvs=jitter, initial_points=init)
+        t1 = time.time()
+        trace = nutpie.sample(compiled, chains=args.chains, cores=args.cores, tune=args.tune,
+                              draws=args.draws, seed=args.seed, adaptation=args.adaptation, target_accept=args.target_accept,
+                              progress_bar=False)
     t2 = time.time()
     post = trace.posterior.to_dataset() if hasattr(trace.posterior, "to_dataset") else trace.posterior
     stats = trace.sample_stats.to_dataset() if hasattr(trace.sample_stats, "to_dataset") else trace.sample_stats
@@ -274,12 +343,14 @@ def main():
     diag = dict(divergences=div, min_ess_bulk=float(summ["ess_bulk"].min()),
                 min_ess_tail=float(summ["ess_tail"].min()), max_rhat=float(summ["r_hat"].max()),
                 worst_rhat=str(summ["r_hat"].idxmax()), worst_ess=str(summ["ess_bulk"].idxmin()),
-                chains=args.chains, tune=args.tune, draws=args.draws, adaptation=args.adaptation, target_accept=args.target_accept,
+                chains=args.chains, tune=args.tune, draws=args.draws,
+                adaptation=args.adaptation if args.sampler == "nutpie" else None, target_accept=args.target_accept,
                 compile_s=round(t1 - t0, 1), sample_s=round(t2 - t1, 1),
                 n_scores=len(df), n_models=len(models), n_benchmarks=len(benches),
                 processed_sha256=hashlib.sha256(src.read_bytes()).hexdigest(),
                 clip=args.clip, sbeta=args.sbeta, delta_prior=args.delta_prior, xbx_nodes=args.xbx,
-                median_centre=args.median_centre, var_match=args.var_match,
+                median_centre=args.median_centre, var_match=args.var_match, censor_bounds=args.censor_bounds,
+                sampler=args.sampler, epoch_attempts=attempts,
                 eci_public_commit=ECI_PUBLIC_COMMIT, fitted_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     diag["passes_epoch_checks"] = bool(div == 0 and diag["min_ess_bulk"] >= MIN_ESS
                                        and diag["max_rhat"] <= MAX_RHAT)
